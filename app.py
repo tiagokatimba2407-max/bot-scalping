@@ -57,6 +57,7 @@ class Bot:
                 self.consec_losses = 0
                 continue
             coin = self.scan()
+            coin["lev"] = self.leverage(coin.get("atr", 0.5))
             if coin["score"] >= 65:
                 risk = self.balance * 0.01
                 win = random.random() > 0.45
