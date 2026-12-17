@@ -1,4 +1,5 @@
-import os, time, random, threading
+import os, time, random, threading, ccxt
+exchange = ccxt.binance({'enableRateLimit': True})
 from datetime import datetime
 from flask import Flask, render_template_string, jsonify
 
@@ -21,15 +22,30 @@ class Bot:
 
     def scan(self):
         coins = ["BTC/USDT","ETH/USDT","SOL/USDT","BNB/USDT","XRP/USDT","DOGE/USDT"]
-        best = None
+        best = {"symbol":"BTC","score":0,"price":0,"atr":0.5}
         for c in coins:
-            score = random.uniform(40, 90)
-            atr = random.uniform(0.2, 2.0)
-            data = {"symbol": c, "score": score, "atr": atr, "lev": self.leverage(atr)}
-            if best is None or score > best["score"]:
-                best = data
+            try:
+                o = exchange.fetch_ohlcv(c, "1m", limit=20)
+                closes = [x[4] for x in o]
+                price = closes[-1]
+                ema9 = sum(closes[-9:])/9
+                ema21 = sum(closes[-21:])/21 if len(closes)>=21 else sum(closes)/len(closes)
+                gains = [max(closes[i]-closes[i-1],0) for i in range(1,len(closes))]
+                losses = [max(closes[i-1]-closes[i],0) for i in range(1,len(closes))]
+                avg_gain = sum(gains[-14:])/14
+                avg_loss = sum(losses[-14:])/14 or 0.0001
+                rsi = 100 - (100/(1+avg_gain/avg_loss))
+                score = 50
+                if ema9 > ema21: score += 20
+                else: score -= 20
+                if 45 < rsi < 65: score += 15
+                elif rsi > 75 or rsi < 25: score -= 15
+                atr = (max(closes[-14:])-min(closes[-14:]))/price*100
+                if score > best["score"]:
+                    best = {"symbol":c.split("/")[0],"score":score,"price":price,"atr":atr}
+            except:
+                continue
         return best
-
     def loop(self):
         self.running = True
         while self.running:
