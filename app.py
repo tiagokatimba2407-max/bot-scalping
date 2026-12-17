@@ -43,7 +43,8 @@ class Bot:
                 atr = (max(closes[-14:])-min(closes[-14:]))/price*100
                 if score > best["score"]:
                     best = {"symbol":c.split("/")[0],"score":score,"price":price,"atr":atr}
-            except:
+                except Exception as e:
+                print("ERRO SCAN", c, e, flush=True)
                 continue
         return best
     def loop(self):
@@ -57,6 +58,7 @@ class Bot:
                 self.consec_losses = 0
                 continue
             coin = self.scan()
+             print("SCAN:", coin, flush=True)
             coin["lev"] = self.leverage(coin.get("atr", 0.5))
             if coin["score"] >= 65:
                 risk = self.balance * 0.01
