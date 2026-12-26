@@ -1,6 +1,8 @@
 import os, time, random, threading, ccxt
 exchange = ccxt.binance({'enableRateLimit': True})
 exchange.urls['api']['public'] = 'https://data-api.binance.vision/api/v3'
+exchange.options['defaultType'] = 'spot'
+exchange.options['fetchMarkets'] = {'types': ['spot']}
 from datetime import datetime
 from flask import Flask, render_template_string, jsonify
 
