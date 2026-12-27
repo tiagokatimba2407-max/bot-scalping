@@ -56,6 +56,7 @@ class Bot:
         self.day = date.today()
         self.consec_losses = 0
         self.history = []
+        self.dataset = []
         self.positions = []
         self.last_error = ""
         self.filters = {}
@@ -111,7 +112,10 @@ class Bot:
             score += max(0, min(10, (vol_ratio - 1) * 5))
             score = max(0, min(100, score))
             results.append({"symbol": c, "score": score, "atr": atr, "lev": self.leverage(atr),
-                            "price": price, "direction": direction})
+                            "price": price, "direction": direction,
+                            "rsi": round(r, 2), "mom": round(mom, 4),
+                            "vol_ratio": round(vol_ratio, 3),
+                            "ema_diff": round((e9 - e21) / price * 100, 4)})
         results.sort(key=lambda x: x["score"], reverse=True)
         return results
 
@@ -122,11 +126,11 @@ class Bot:
     def open_position(self, coin):
         entry = coin["price"]
         sl_frac = max(coin["atr"] / 100, 0.0015)
-        tp_frac = sl_frac * 2
+        tp_frac = sl_frac * 2 + 0.0008
         sgn = 1 if coin["direction"] == "LONG" else -1
         sl = entry * (1 - sgn * sl_frac)
         tp = entry * (1 + sgn * tp_frac)
-        risk = self.balance * 0.01
+        risk = self.balance * 0.005
         notional = min(risk / sl_frac, self.balance * coin["lev"] * 0.95)
         qty = notional / entry
         if self.mode == "REAL":
@@ -158,7 +162,11 @@ class Bot:
             notional = qty * entry
         pos = {"symbol": coin["symbol"], "direction": coin["direction"],
                "lev": coin["lev"], "entry": entry, "sl": sl, "tp": tp,
-               "qty": qty, "notional": notional, "opened": time.time()}
+               "qty": qty, "notional": notional, "opened": time.time(),
+               "score": round(coin["score"], 1), "atr": round(coin["atr"], 4),
+               "rsi": coin["rsi"], "mom": coin["mom"],
+               "vol_ratio": coin["vol_ratio"], "ema_diff": coin["ema_diff"],
+               "hour": datetime.now().hour}
         self.positions.append(pos)
         print("ABRIU", self.mode, pos, flush=True)
 
@@ -189,6 +197,13 @@ class Bot:
             "lev": p["lev"],
             "result": ("WIN" if win else "LOSS") + " " + reason,
             "pnl": round(pnl, 2)
+        })
+        self.dataset.append({
+            "symbol": p["symbol"], "direction": p["direction"], "lev": p["lev"],
+            "score": p["score"], "atr": p["atr"], "rsi": p["rsi"], "mom": p["mom"],
+            "vol_ratio": p["vol_ratio"], "ema_diff": p["ema_diff"], "hour": p["hour"],
+            "duration_s": int(time.time() - p["opened"]),
+            "reason": reason, "win": 1 if win else 0, "pnl": round(pnl, 2)
         })
         print("FECHOU", p["symbol"], reason, round(pnl, 2), flush=True)
         if p in self.positions:
@@ -233,6 +248,9 @@ class Bot:
                     time.sleep(5)
                     continue
                 if self.daily_pnl < -self.balance * 0.03:
+                    if self.positions:
+                        time.sleep(5)
+                        continue
                     self.running = False
                     self.last_error = "Parou: limite de perda diaria de 3%"
                     break
@@ -250,7 +268,8 @@ class Bot:
                 for coin in candidates:
                     if len(self.positions) >= MAX_POSITIONS:
                         break
-                    if coin["score"] >= 65:
+                    same_dir = sum(1 for p in self.positions if p["direction"] == coin["direction"])
+                    if coin["score"] >= 72 and same_dir < 2:
                         self.open_position(coin)
                 time.sleep(5)
             except Exception as e:
@@ -322,6 +341,10 @@ def toggle():
 def history():
     return jsonify(balance=bot.balance, running=bot.running, mode=bot.mode,
                    history=bot.history[-20:], positions=bot.positions, error=bot.last_error)
+
+@app.route('/dataset')
+def dataset():
+    return jsonify(total=len(bot.dataset), trades=bot.dataset)
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 10000)))
