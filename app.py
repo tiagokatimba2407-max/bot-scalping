@@ -1,21 +1,64 @@
-import os, time, random, threading, ccxt
-exchange = ccxt.binance({'enableRateLimit': True})
-exchange.urls['api']['public'] = 'https://data-api.binance.vision/api/v3'
-exchange.options['defaultType'] = 'spot'
-exchange.options['fetchMarkets'] = {'types': ['spot']}
-from datetime import datetime
+import os, time, threading, json, math, hmac, hashlib
+import urllib.request, urllib.parse, urllib.error
+from datetime import datetime, date
 from flask import Flask, render_template_string, jsonify
 
 app = Flask(__name__)
+FAPI = "https://fapi.binance.com"
+API_KEY = os.environ.get("BINANCE_API_KEY", "")
+API_SECRET = os.environ.get("BINANCE_API_SECRET", "")
+
+def http(method, path, params=None, signed=False):
+    params = dict(params or {})
+    headers = {}
+    if signed:
+        params["timestamp"] = int(time.time() * 1000)
+        params["recvWindow"] = 10000
+        qs = urllib.parse.urlencode(params)
+        params["signature"] = hmac.new(API_SECRET.encode(), qs.encode(), hashlib.sha256).hexdigest()
+        headers["X-MBX-APIKEY"] = API_KEY
+    qs = urllib.parse.urlencode(params)
+    url = FAPI + path + ("?" + qs if qs else "")
+    req = urllib.request.Request(url, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise Exception(f"Binance {e.code}: {e.read().decode()[:200]}")
+
+def ema(vals, n):
+    k = 2 / (n + 1)
+    e = vals[0]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+    return e
+
+def rsi(closes, n=14):
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i-1]
+        gains.append(max(d, 0)); losses.append(max(-d, 0))
+    ag = sum(gains[-n:]) / n; al = sum(losses[-n:]) / n
+    if al == 0: return 100.0
+    return 100 - 100 / (1 + ag / al)
 
 class Bot:
     def __init__(self):
         self.mode = "TESTE"
         self.running = False
-        self.balance = 1000.0
+        self.test_balance = 1000.0
+        self.real_balance = 0.0
         self.daily_pnl = 0.0
+        self.day = date.today()
         self.consec_losses = 0
         self.history = []
+        self.position = None
+        self.last_error = ""
+        self.filters = {}
+
+    @property
+    def balance(self):
+        return self.real_balance if self.mode == "REAL" else self.test_balance
 
     def leverage(self, atr):
         if atr < 0.3: return 20
@@ -23,60 +66,184 @@ class Bot:
         if atr < 1.5: return 5
         return 1
 
+    def load_filters(self):
+        if self.filters: return
+        info = http("GET", "/fapi/v1/exchangeInfo")
+        for s in info["symbols"]:
+            f = {x["filterType"]: x for x in s["filters"]}
+            if "LOT_SIZE" in f and "PRICE_FILTER" in f:
+                self.filters[s["symbol"]] = (float(f["LOT_SIZE"]["stepSize"]),
+                                              float(f["PRICE_FILTER"]["tickSize"]),
+                                              float(f.get("MIN_NOTIONAL", {}).get("notional", 5)))
+
     def scan(self):
-        coins = ["BTC/USDT","ETH/USDT","SOL/USDT","BNB/USDT","XRP/USDT","DOGE/USDT"]
-        best = {"symbol":"BTC","score":0,"price":0,"atr":0.5}
+        coins = ["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT","DOGEUSDT"]
+        best = None
         for c in coins:
-            try:
-                o = exchange.fetch_ohlcv(c, "1m", limit=20)
-                closes = [x[4] for x in o]
-                price = closes[-1]
-                ema9 = sum(closes[-9:])/9
-                ema21 = sum(closes[-21:])/21 if len(closes)>=21 else sum(closes)/len(closes)
-                gains = [max(closes[i]-closes[i-1],0) for i in range(1,len(closes))]
-                losses = [max(closes[i-1]-closes[i],0) for i in range(1,len(closes))]
-                avg_gain = sum(gains[-14:])/14
-                avg_loss = sum(losses[-14:])/14 or 0.0001
-                rsi = 100 - (100/(1+avg_gain/avg_loss))
-                score = 50
-                if ema9 > ema21: score += 20
-                else: score -= 20
-                if 45 < rsi < 65: score += 15
-                elif rsi > 75 or rsi < 25: score -= 15
-                atr = (max(closes[-14:])-min(closes[-14:]))/price*100
-                if score > best["score"]:
-                    best = {"symbol":c.split("/")[0],"score":score,"price":price,"atr":atr}
-            except Exception as e:
-                    print("ERRO SCAN", c, e, flush=True)
-                    continue
+            k = http("GET", "/fapi/v1/klines", {"symbol": c, "interval": "1m", "limit": 100})
+            closes = [float(x[4]) for x in k]
+            highs = [float(x[2]) for x in k]
+            lows = [float(x[3]) for x in k]
+            vols = [float(x[5]) for x in k]
+            price = closes[-1]
+            trs = [max(highs[i]-lows[i], abs(highs[i]-closes[i-1]), abs(lows[i]-closes[i-1]))
+                   for i in range(1, len(k))]
+            atr = (sum(trs[-14:]) / 14) / price * 100
+            e9, e21 = ema(closes, 9), ema(closes, 21)
+            r = rsi(closes)
+            mom = (price / closes[-6] - 1) * 100
+            vol_ratio = vols[-1] / (sum(vols[-21:-1]) / 20) if sum(vols[-21:-1]) else 1
+            direction = "LONG" if e9 >= e21 else "SHORT"
+            sgn = 1 if direction == "LONG" else -1
+            score = 50
+            score += max(-20, min(20, sgn * (e9 - e21) / price * 100 * 200))
+            score += max(-15, min(15, sgn * mom * 30))
+            score += max(-10, min(10, sgn * (r - 50) * 0.4))
+            score += max(0, min(10, (vol_ratio - 1) * 5))
+            score = max(0, min(100, score))
+            data = {"symbol": c, "score": score, "atr": atr, "lev": self.leverage(atr),
+                    "price": price, "direction": direction}
+            if best is None or score > best["score"]:
+                best = data
         return best
+
+    def price_now(self, symbol):
+        d = http("GET", "/fapi/v1/ticker/price", {"symbol": symbol})
+        return float(d["price"])
+
+    def open_position(self, coin):
+        entry = coin["price"]
+        sl_frac = max(coin["atr"] / 100, 0.0015)
+        tp_frac = sl_frac * 2
+        sgn = 1 if coin["direction"] == "LONG" else -1
+        sl = entry * (1 - sgn * sl_frac)
+        tp = entry * (1 + sgn * tp_frac)
+        risk = self.balance * 0.01
+        notional = min(risk / sl_frac, self.balance * coin["lev"] * 0.95)
+        qty = notional / entry
+        if self.mode == "REAL":
+            self.load_filters()
+            step, tick, min_notional = self.filters[coin["symbol"]]
+            qty = math.floor(qty / step) * step
+            if qty * entry < min_notional:
+                raise Exception("Valor abaixo do minimo da Binance para " + coin["symbol"])
+            sl = round(sl / tick) * tick
+            tp = round(tp / tick) * tick
+            try:
+                http("POST", "/fapi/v1/marginType",
+                     {"symbol": coin["symbol"], "marginType": "ISOLATED"}, signed=True)
+            except Exception:
+                pass
+            http("POST", "/fapi/v1/leverage",
+                 {"symbol": coin["symbol"], "leverage": coin["lev"]}, signed=True)
+            side = "BUY" if sgn == 1 else "SELL"
+            close_side = "SELL" if sgn == 1 else "BUY"
+            order = http("POST", "/fapi/v1/order",
+                         {"symbol": coin["symbol"], "side": side, "type": "MARKET",
+                          "quantity": f"{qty:.8f}".rstrip("0").rstrip(".")}, signed=True)
+            entry = float(order.get("avgPrice") or entry)
+            for typ, px in [("STOP_MARKET", sl), ("TAKE_PROFIT_MARKET", tp)]:
+                http("POST", "/fapi/v1/order",
+                     {"symbol": coin["symbol"], "side": close_side, "type": typ,
+                      "stopPrice": f"{px:.8f}".rstrip("0").rstrip("."),
+                      "closePosition": "true", "workingType": "MARK_PRICE"}, signed=True)
+            notional = qty * entry
+        self.position = {"symbol": coin["symbol"], "direction": coin["direction"],
+                         "lev": coin["lev"], "entry": entry, "sl": sl, "tp": tp,
+                         "qty": qty, "notional": notional, "opened": time.time()}
+        print("ABRIU", self.mode, self.position, flush=True)
+
+    def close_position(self, exit_price, reason):
+        p = self.position
+        sgn = 1 if p["direction"] == "LONG" else -1
+        if self.mode == "REAL":
+            time.sleep(2)
+            inc = http("GET", "/fapi/v1/income",
+                       {"symbol": p["symbol"], "limit": 20,
+                        "startTime": int((time.time() - 600) * 1000)}, signed=True)
+            pnl = sum(float(i["income"]) for i in inc
+                      if i["incomeType"] in ("REALIZED_PNL", "COMMISSION"))
+            try:
+                http("DELETE", "/fapi/v1/allOpenOrders", {"symbol": p["symbol"]}, signed=True)
+            except Exception:
+                pass
+            self.refresh_real_balance()
+        else:
+            pnl = sgn * (exit_price - p["entry"]) / p["entry"] * p["notional"]
+            pnl -= p["notional"] * 0.0004 * 2
+            self.test_balance += pnl
+        self.daily_pnl += pnl
+        win = pnl > 0
+        self.consec_losses = 0 if win else self.consec_losses + 1
+        self.history.append({
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "symbol": p["symbol"].replace("USDT", "/USDT") + " " + p["direction"],
+            "lev": p["lev"],
+            "result": ("WIN" if win else "LOSS") + " " + reason,
+            "pnl": round(pnl, 2)
+        })
+        print("FECHOU", reason, round(pnl, 2), flush=True)
+        self.position = None
+
+    def refresh_real_balance(self):
+        acc = http("GET", "/fapi/v2/account", signed=True)
+        self.real_balance = float(acc["totalWalletBalance"])
+
+    def monitor(self):
+        p = self.position
+        price = self.price_now(p["symbol"])
+        sgn = 1 if p["direction"] == "LONG" else -1
+        if self.mode == "REAL":
+            pos = http("GET", "/fapi/v2/positionRisk", {"symbol": p["symbol"]}, signed=True)
+            amt = float(pos[0]["positionAmt"]) if pos else 0
+            if amt == 0:
+                self.close_position(price, "TP/SL")
+                return True
+        else:
+            if sgn * (price - p["tp"]) >= 0:
+                self.close_position(p["tp"], "TP"); return True
+            if sgn * (p["sl"] - price) >= 0:
+                self.close_position(p["sl"], "SL"); return True
+        if time.time() - p["opened"] > 1800:
+            if self.mode == "REAL":
+                side = "SELL" if sgn == 1 else "BUY"
+                http("POST", "/fapi/v1/order",
+                     {"symbol": p["symbol"], "side": side, "type": "MARKET",
+                      "closePosition": "true"}, signed=True)
+            self.close_position(price, "TEMPO")
+            return True
+        return False
+
     def loop(self):
-        self.running = True
         while self.running:
-            if self.daily_pnl < -self.balance * 0.03:
-                self.running = False
-                break
-            if self.consec_losses >= 3:
+            try:
+                if date.today() != self.day:
+                    self.day = date.today(); self.daily_pnl = 0.0
+                if self.position:
+                    if self.monitor():
+                        time.sleep(30)
+                    else:
+                        time.sleep(5)
+                    continue
+                if self.daily_pnl < -self.balance * 0.03:
+                    self.running = False
+                    self.last_error = "Parou: limite de perda diaria de 3%"
+                    break
+                if self.consec_losses >= 3:
+                    time.sleep(30)
+                    self.consec_losses = 0
+                    continue
+                coin = self.scan()
+                self.last_error = ""
+                print("SCAN", coin["symbol"], round(coin["score"], 1),
+                      coin["direction"], "ATR", round(coin["atr"], 3), flush=True)
+                if coin["score"] >= 65:
+                    self.open_position(coin)
+                time.sleep(5)
+            except Exception as e:
+                self.last_error = str(e)
+                print("ERRO", e, flush=True)
                 time.sleep(30)
-                self.consec_losses = 0
-                continue
-            coin = self.scan()
-            coin["lev"] = self.leverage(coin.get("atr", 0.5))
-            if coin["score"] >= 65:
-                risk = self.balance * 0.01
-                win = random.random() > 0.45
-                pnl = risk * 2 if win else -risk
-                self.balance += pnl
-                self.daily_pnl += pnl
-                self.consec_losses = 0 if win else self.consec_losses + 1
-                self.history.append({
-                    "time": datetime.now().strftime("%H:%M:%S"),
-                    "symbol": coin["symbol"],
-                    "lev": coin["lev"],
-                    "result": "WIN" if win else "LOSS",
-                    "pnl": round(pnl, 2)
-                })
-            time.sleep(5)
 
 bot = Bot()
 
@@ -86,6 +253,7 @@ HTML = """
 <button onclick="fetch('/start')" style="background:green;color:white;padding:15px;font-size:18px">LIGAR BOT</button>
 <button onclick="fetch('/stop')" style="background:red;color:white;padding:15px;font-size:18px">DESLIGAR</button>
 <button onclick="fetch('/toggle')" style="background:orange;padding:15px;font-size:18px">TESTE / REAL</button>
+<p id="pos"></p><p id="err" style="color:red"></p>
 <h2>Historico</h2><div id="hist"></div>
 <script>
 setInterval(async()=>{
@@ -93,6 +261,8 @@ setInterval(async()=>{
  document.getElementById('bal').innerText='$'+d.balance.toFixed(2);
  document.getElementById('mode').innerText=d.mode;
  document.getElementById('st').innerText=d.running?'A CORRER':'PARADO';
+ document.getElementById('pos').innerText=d.position?('Aberto: '+d.position.symbol+' '+d.position.direction+' '+d.position.lev+'x entrada '+d.position.entry+' TP '+d.position.tp.toFixed(4)+' SL '+d.position.sl.toFixed(4)):'Sem posicao aberta';
+ document.getElementById('err').innerText=d.error||'';
  document.getElementById('hist').innerHTML=d.history.map(h=>`<p>${h.time} ${h.symbol} ${h.lev}x ${h.result} $${h.pnl}</p>`).join('');
 },2000);
 </script>
@@ -104,6 +274,7 @@ def index(): return render_template_string(HTML)
 @app.route('/start')
 def start():
     if not bot.running:
+        bot.running = True
         threading.Thread(target=bot.loop, daemon=True).start()
     return "ok"
 
@@ -114,13 +285,30 @@ def stop():
 
 @app.route('/toggle')
 def toggle():
-    bot.mode = "REAL" if bot.mode == "TESTE" else "TESTE"
+    if bot.position:
+        bot.last_error = "Fecha a posicao aberta antes de trocar de modo"
+        return "ok"
+    if bot.mode == "TESTE":
+        if not API_KEY or not API_SECRET:
+            bot.last_error = "REAL bloqueado: faltam BINANCE_API_KEY e BINANCE_API_SECRET no Render"
+            return "ok"
+        try:
+            bot.refresh_real_balance()
+        except Exception as e:
+            bot.last_error = "REAL bloqueado: " + str(e)
+            return "ok"
+        bot.mode = "REAL"
+    else:
+        bot.mode = "TESTE"
     bot.running = False
+    bot.daily_pnl = 0.0
+    bot.consec_losses = 0
     return "ok"
 
 @app.route('/history')
 def history():
-    return jsonify(balance=bot.balance, running=bot.running, mode=bot.mode, history=bot.history[-20:])
+    return jsonify(balance=bot.balance, running=bot.running, mode=bot.mode,
+                   history=bot.history[-20:], position=bot.position, error=bot.last_error)
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 10000)))
