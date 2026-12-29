@@ -160,13 +160,13 @@ class Bot:
     def open_position(self, coin):
         entry = coin["price"]
         tp_mult, max_time = STRATEGIES[coin["strategy"]]
-        sl_frac = max(coin["atr"] / 100, 0.0015)
+        sl_frac = max(coin["atr"] / 100, 0.003)
         tp_frac = sl_frac * tp_mult + 0.0008
         sgn = 1 if coin["direction"] == "LONG" else -1
         sl = entry * (1 - sgn * sl_frac)
         tp = entry * (1 + sgn * tp_frac)
         risk = self.balance * 0.005
-        notional = min(risk / sl_frac, self.balance * 0.15 * coin["lev"])
+        notional = min(risk / (sl_frac + 0.0008), self.balance * 0.15 * coin["lev"])
         qty = notional / entry
         if self.mode == "REAL":
             self.load_filters()
@@ -295,7 +295,7 @@ class Bot:
                     self.last_error = "Parou: limite de perda diaria de 3%"
                     break
                 if self.consec_losses >= 3:
-                    time.sleep(30)
+                    time.sleep(300)
                     self.consec_losses = 0
                     continue
                 if time.time() - self.last_scan < 7:
@@ -314,7 +314,7 @@ class Bot:
                         break
                     same_dir = sum(1 for p in self.positions if p["direction"] == coin["direction"])
                     used = {p["strategy"] for p in self.positions}
-                    if coin["score"] >= 72 and same_dir < 3 and coin["strategy"] not in used:
+                    if coin["score"] >= 80 and same_dir < 3 and coin["strategy"] not in used:
                         self.open_position(coin)
                 time.sleep(2)
             except Exception as e:
