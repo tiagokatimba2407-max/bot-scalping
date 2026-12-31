@@ -12,9 +12,9 @@ COINS = ["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT","DOGEUSDT",
          "ADAUSDT","AVAXUSDT","LINKUSDT","LTCUSDT","NEARUSDT","ARBUSDT",
          "SUIUSDT","ATOMUSDT","FILUSDT"]
 # estrategia: (multiplicador do TP, tempo maximo em segundos)
-STRATEGIES = {"TENDENCIA": (2.5, 900), "MOMENTUM": (2.0, 300),
-              "REVERSAO": (1.5, 600), "ROMPIMENTO": (2.2, 600),
-              "VOLUME": (1.8, 300)}
+STRATEGIES = {"TENDENCIA": (1.8, 900), "MOMENTUM": (1.5, 900),
+              "REVERSAO": (1.2, 900), "ROMPIMENTO": (1.7, 900),
+              "VOLUME": (1.4, 900)}
 
 def http(method, path, params=None, signed=False):
     params = dict(params or {})
@@ -314,7 +314,8 @@ class Bot:
                         break
                     same_dir = sum(1 for p in self.positions if p["direction"] == coin["direction"])
                     used = {p["strategy"] for p in self.positions}
-                    if coin["score"] >= 80 and same_dir < 3 and coin["strategy"] not in used:
+                    if (coin["score"] >= 80 and same_dir < 3
+                            and coin["strategy"] not in used and coin["atr"] >= 0.12):
                         self.open_position(coin)
                 time.sleep(2)
             except Exception as e:
